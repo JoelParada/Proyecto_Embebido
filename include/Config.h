@@ -1,6 +1,6 @@
 #ifndef CONFIG_H
 #define CONFIG_H
-
+//MECOMIUNSASALCHIPAPA
 //================ OLED =================
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
