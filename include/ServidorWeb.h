@@ -8,8 +8,10 @@ void WebServer_begin();
 void WebServer_update(
     int bpm,
     int spo2,
-    float temperatura,
-    int ecg
+    float temperatura
 );
+
+// Se llama cada vez que exista una nueva muestra ECG.
+void WebServer_agregarMuestraECG(int ecg);
 
 #endif

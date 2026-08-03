@@ -17,4 +17,7 @@ int ECG_getBPM();
 int ECG_getValue();
 bool ECG_getBeat();
 
+// Devuelve true cuando algún electrodo está desconectado.
+bool ECG_electrodosDesconectados();
+
 #endif

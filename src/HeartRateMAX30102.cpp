@@ -3,36 +3,67 @@
 #include "SensorMAX30102.h"
 #include "heartRate.h"
 
+// ================================================================
+// CONFIGURACION
+// ================================================================
+
+// BPM devuelto al resto del proyecto.
+// -1 significa que todavía no existe una lectura válida.
 static int bpmEstable = -1;
 
-static const uint32_t UMBRAL_DEDO = 50000;
+// Umbral mínimo para considerar que existe un dedo.
+// Se deja más flexible que el valor anterior de 50000.
+static const uint32_t UMBRAL_DEDO = 10000;
 
-// Con la configuración actual:
-// sampleRate = 100 y sampleAverage = 4
-// se obtienen aproximadamente 25 muestras efectivas por segundo.
-static const float MUESTRAS_POR_SEGUNDO = 25.0f;
-
+// Cantidad de valores usados para calcular el promedio.
 static const byte TOTAL_BPM = 4;
-static byte historialBPM[TOTAL_BPM] = {0, 0, 0, 0};
+
+// Tiempo máximo sin detectar un latido válido.
+static const unsigned long TIEMPO_SIN_LATIDO_MS = 3000;
+
+
+// ================================================================
+// VARIABLES
+// ================================================================
+
+static byte historialBPM[TOTAL_BPM] =
+{
+    0, 0, 0, 0
+};
 
 static byte posicionBPM = 0;
 static byte cantidadBPM = 0;
 
+// Permite verificar que no procesemos dos veces la misma muestra.
 static unsigned long ultimaMuestraProcesada = 0;
-static unsigned long muestraUltimoLatido = 0;
+
+// Tiempo en milisegundos del último pulso detectado.
+static unsigned long tiempoUltimoLatido = 0;
+
+
+// ================================================================
+// REINICIAR CALCULO
+// ================================================================
 
 static void reiniciarBPM()
 {
     bpmEstable = -1;
+
     posicionBPM = 0;
     cantidadBPM = 0;
-    muestraUltimoLatido = 0;
+
+    tiempoUltimoLatido = 0;
 
     for (byte i = 0; i < TOTAL_BPM; i++)
     {
         historialBPM[i] = 0;
     }
 }
+
+
+// ================================================================
+// INICIALIZACION
+// ================================================================
 
 void HeartRate_begin()
 {
@@ -42,12 +73,17 @@ void HeartRate_begin()
     reiniciarBPM();
 }
 
+
+// ================================================================
+// ACTUALIZACION
+// ================================================================
+
 void HeartRate_update()
 {
     unsigned long numeroMuestra =
         SensorMAX30102_getNumeroMuestra();
 
-    // No procesar dos veces la misma muestra
+    // No procesar dos veces la misma muestra.
     if (numeroMuestra == ultimaMuestraProcesada)
     {
         return;
@@ -55,68 +91,94 @@ void HeartRate_update()
 
     ultimaMuestraProcesada = numeroMuestra;
 
-    uint32_t valorIR = SensorMAX30102_getIR();
+    uint32_t valorIR =
+        SensorMAX30102_getIR();
 
-    // Sin dedo
+    unsigned long tiempoActual =
+        millis();
+
+    // ============================================================
+    // COMPROBAR SI EXISTE UN DEDO
+    // ============================================================
+
     if (valorIR < UMBRAL_DEDO)
     {
         reiniciarBPM();
         return;
     }
 
-    // Detectar pico de pulso
-    if (!checkForBeat(valorIR))
+    // ============================================================
+    // DETECTAR UN PULSO
+    // ============================================================
+
+    if (checkForBeat(valorIR))
     {
-        return;
+        // El primer pulso solo sirve como referencia temporal.
+        if (tiempoUltimoLatido == 0)
+        {
+            tiempoUltimoLatido = tiempoActual;
+            return;
+        }
+
+        unsigned long intervalo =
+            tiempoActual - tiempoUltimoLatido;
+
+        tiempoUltimoLatido = tiempoActual;
+
+        if (intervalo == 0)
+        {
+            return;
+        }
+
+        // BPM calculado mediante el tiempo real entre pulsos.
+        float bpmInstantaneo =
+            60000.0f / intervalo;
+
+        // Rechazar resultados fuera de un rango razonable.
+        if (bpmInstantaneo < 40.0f ||
+            bpmInstantaneo > 200.0f)
+        {
+            return;
+        }
+
+        historialBPM[posicionBPM] =
+            static_cast<byte>(bpmInstantaneo);
+
+        posicionBPM =
+            (posicionBPM + 1) % TOTAL_BPM;
+
+        if (cantidadBPM < TOTAL_BPM)
+        {
+            cantidadBPM++;
+        }
+
+        int suma = 0;
+
+        for (byte i = 0; i < cantidadBPM; i++)
+        {
+            suma += historialBPM[i];
+        }
+
+        bpmEstable =
+            suma / cantidadBPM;
     }
 
-    // El primer latido solo sirve como referencia
-    if (muestraUltimoLatido == 0)
+    // ============================================================
+    // REINICIAR SI DEJA DE DETECTAR PULSOS
+    // ============================================================
+
+    if (tiempoUltimoLatido > 0 &&
+        tiempoActual - tiempoUltimoLatido >
+            TIEMPO_SIN_LATIDO_MS)
     {
-        muestraUltimoLatido = numeroMuestra;
-        return;
+        reiniciarBPM();
     }
-
-    unsigned long diferenciaMuestras =
-        numeroMuestra - muestraUltimoLatido;
-
-    muestraUltimoLatido = numeroMuestra;
-
-    if (diferenciaMuestras == 0)
-    {
-        return;
-    }
-
-    float bpmInstantaneo =
-        (60.0f * MUESTRAS_POR_SEGUNDO) /
-        diferenciaMuestras;
-
-    if (bpmInstantaneo < 40.0f ||
-        bpmInstantaneo > 200.0f)
-    {
-        return;
-    }
-
-    historialBPM[posicionBPM] =
-        static_cast<byte>(bpmInstantaneo);
-
-    posicionBPM =
-        (posicionBPM + 1) % TOTAL_BPM;
-
-    if (cantidadBPM < TOTAL_BPM)
-    {
-        cantidadBPM++;
-    }
-
-    int suma = 0;
-
-    for (byte i = 0; i < cantidadBPM; i++)
-    {
-        suma += historialBPM[i];
-    }
-
-    bpmEstable = suma / cantidadBPM;
 }
+
+
+// ================================================================
+// OBTENER BPM
+// ================================================================
 
 int HeartRate_getBPM()
 {

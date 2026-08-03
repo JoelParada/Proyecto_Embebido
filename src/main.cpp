@@ -9,7 +9,7 @@
 #include "MicroSD.h"
 #include "Sesiones.h"
 #include "SensorMAX30102.h"
-#include "HeartRateMAX30102.h"
+//#include "HeartRateMAX30102.h"
 #include "ModoAhorro.h"
 #include "Sincronizacion.h"
 // ====================================================================
@@ -22,6 +22,21 @@
 // ====================================================================
 int spo2Calculado = -1;
 float tempCalculada = 36.5;
+int bpmMAX30102 = 0;
+
+int candidatoBPM = 0;
+byte confirmacionesBPM = 0;
+
+const byte CONFIRMACIONES_NECESARIAS = 3;
+const int TOLERANCIA_BPM = 10;
+
+int bpmInstantaneoMAX = -1;
+
+unsigned long tiempoUltimoBPMValido = 0;
+unsigned long inicioBPMCritico = 0;
+
+bool alarmaBPMConfirmada = false;
+
 unsigned long tiempoUltimaAlarma = 0;
 bool estadoAlarma = false;
 
@@ -61,7 +76,7 @@ if(!MAX30102_begin())
     Serial.println("ERROR: MAX30102 no encontrado");
     while(1);
 }
-HeartRate_begin();
+//HeartRate_begin();
 
   Serial.println("MAX30102 listo"); 
   WebServer_begin();
@@ -104,19 +119,102 @@ if (ModoAhorro_estaActivo())
     digitalWrite(pinBuzzer, LOW);
 
     WebServer_update(
-        -1,
-        -1,
-        tempCalculada,
-        ECG_getValue()
-    );
+    -1,
+    -1,
+    tempCalculada
+);
 
     delay(10);
     return;
 }
 
-MAX30102_update();
-HeartRate_update();
+// ================================================================
+// ACTUALIZAR MAX30102
+// ================================================================
 
+MAX30102_update();
+
+int lecturaBPM = MAX30102_getHeartRate();
+
+bpmInstantaneoMAX = lecturaBPM;
+
+if (lecturaBPM >= 25 && lecturaBPM <= 220)
+{
+    tiempoUltimoBPMValido = tiempoActualLoop;
+
+    // Primera lectura candidata
+    if (candidatoBPM == 0)
+    {
+        candidatoBPM = lecturaBPM;
+        confirmacionesBPM = 1;
+    }
+    // La nueva lectura se parece a la candidata
+    else if (abs(lecturaBPM - candidatoBPM) <= TOLERANCIA_BPM)
+    {
+        candidatoBPM =
+            static_cast<int>(
+                candidatoBPM * 0.70f +
+                lecturaBPM * 0.30f
+            );
+
+        if (confirmacionesBPM < CONFIRMACIONES_NECESARIAS)
+        {
+            confirmacionesBPM++;
+        }
+    }
+    // Lectura muy diferente: iniciar una nueva candidata
+    else
+    {
+        candidatoBPM = lecturaBPM;
+        confirmacionesBPM = 1;
+    }
+
+    // Solo aceptar el valor después de varias confirmaciones
+    if (confirmacionesBPM >= CONFIRMACIONES_NECESARIAS)
+    {
+        if (bpmMAX30102 == 0)
+        {
+            bpmMAX30102 = candidatoBPM;
+        }
+        else
+        {
+            bpmMAX30102 =
+                static_cast<int>(
+                    bpmMAX30102 * 0.80f +
+                    candidatoBPM * 0.20f
+                );
+        }
+    }
+}
+
+if (!MAX30102_hayDedo())
+{
+    bpmMAX30102 = 0;
+    bpmInstantaneoMAX = -1;
+
+    candidatoBPM = 0;
+    confirmacionesBPM = 0;
+
+    tiempoUltimoBPMValido = 0;
+    inicioBPMCritico = 0;
+    alarmaBPMConfirmada = false;
+}
+
+// Mostrar datos solo una vez por segundo
+static unsigned long ultimoDebugMAX = 0;
+
+if (tiempoActualLoop - ultimoDebugMAX >= 1000)
+{
+    ultimoDebugMAX = tiempoActualLoop;
+
+    Serial.print("BPM MAX30102: ");
+    Serial.print(MAX30102_getHeartRate());
+
+    Serial.print(" | SpO2: ");
+    Serial.println(MAX30102_getSpO2());
+}
+Serial.print("IR: ");
+Serial.println(sensor.getIR());
   // ====================================================================
   // TAREA 1: NAVEGACIÓN (Máquina de estados con Antirrebote)
   // ====================================================================
@@ -133,8 +231,16 @@ HeartRate_update();
   // TAREA 2: ADQUISICIÓN Y PROCESAMIENTO ECG (Ejecución estricta cada 10ms)
   // ====================================================================
   if (tiempoActualLoop - tiempoAnterior >= 10) {
-    tiempoAnterior = tiempoActualLoop;
+    tiempoAnterior += 10;
 
+    ECG_update();
+
+int ecgValue = ECG_getValue();
+
+// Siempre enviar una muestra.
+// Con electrodos desconectados ECG_getValue() devuelve 2048,
+// por lo que la web dibujará una línea recta.
+WebServer_agregarMuestraECG(ecgValue);
 
 
       // Leer SpO2 solamente si el dato es válido
@@ -160,12 +266,7 @@ else
       // Temperatura (por ahora sigue siendo simulada)
       tempCalculada = map(analogRead(potTemp), 0, 4095, 340, 400) / 10.0;
 
-      // Actualizar ECG
-      ECG_update();
-
       
-      int ecgValue = ECG_getValue();
-      bool ledEncendido = ECG_getBeat();
       /*
       bool electrodoDesconectado =
         digitalRead(pinLOPlus) ||
@@ -187,14 +288,66 @@ else
 //Serial.print("  LO-: ");
 //Serial.println(digitalRead(pinLOMinus));
     
+    bool bpmFueraDeRango =
+    bpmInstantaneoMAX >= 25 &&
+    (bpmInstantaneoMAX < 50 ||
+     bpmInstantaneoMAX > 120);
 
-    // Lógica consolidada de alarmas (Taquicardia, Bradicardia, Hipoxia, Fiebre, Hipotermia)
-    bool alarmaCritica =
-    (ECG_getBPM() > 0 &&
-     (ECG_getBPM() < 50 || ECG_getBPM() > 120)) ||
-    (spo2Calculado > 0 && spo2Calculado < 90) ||
-    tempCalculada > 38.5 ||
+bool sinPulsoValido =
+    MAX30102_hayDedo() &&
+    tiempoUltimoBPMValido > 0 &&
+    tiempoActualLoop - tiempoUltimoBPMValido >= 5000;
+
+if (bpmFueraDeRango || sinPulsoValido)
+{
+    if (inicioBPMCritico == 0)
+    {
+        inicioBPMCritico = tiempoActualLoop;
+    }
+
+    // La condición debe mantenerse 3 segundos.
+    if (tiempoActualLoop - inicioBPMCritico >= 5000)
+    {
+        alarmaBPMConfirmada = true;
+    }
+}
+else
+{
+    inicioBPMCritico = 0;
+    alarmaBPMConfirmada = false;
+}
+    
+bool alarmaBradicardia =
+    alarmaBPMConfirmada &&
+    bpmMAX30102 > 0 &&
+    bpmMAX30102 < 50;
+
+bool alarmaTaquicardia =
+    alarmaBPMConfirmada &&
+    bpmMAX30102 > 120;
+
+bool alarmaHipoxia =
+    spo2Calculado > 0 &&
+    spo2Calculado < 90;
+
+bool alarmaFiebre =
+    tempCalculada > 38.5;
+
+bool alarmaHipotermia =
     tempCalculada < 35.5;
+
+bool alarmaSinPulso =
+    MAX30102_hayDedo() &&
+    bpmMAX30102 == 0;
+
+// Lógica consolidada de alarmas (Taquicardia, Bradicardia, Hipoxia, Fiebre, Hipotermia)
+    bool alarmaCritica =
+    alarmaBradicardia ||
+    alarmaTaquicardia ||
+    alarmaHipoxia ||
+    alarmaFiebre ||
+    alarmaHipotermia ||
+    alarmaSinPulso;
 
     if (alarmaCritica) {
       if (tiempoActualLoop - tiempoUltimaAlarma > 150) { 
@@ -203,7 +356,7 @@ else
         tiempoUltimaAlarma = tiempoActualLoop;
       }
     } else {
-      digitalWrite(pinBuzzer, ledEncendido); // Bip normal sincronizado con latido
+      digitalWrite(pinBuzzer, LOW); // Bip normal sincronizado con latido
     }
 
     // Dibujo en tiempo real de la onda (Exclusivo del estado 1)
@@ -233,7 +386,9 @@ if (++contadorRefresco >= 4) {
     display.fillRect(72, 0, 56, 10, SSD1306_BLACK);
     display.setCursor(72, 0);
     display.print("BPM:");
-    display.print(ECG_getBPM() == 0 ? "--" : String(ECG_getBPM()));
+    display.print(
+    bpmMAX30102 == 0 ? "--" : String(bpmMAX30102)
+    );
     display.display();
     contadorRefresco = 0;
 }
@@ -255,7 +410,7 @@ if (++contadorRefresco >= 4) {
         case 0: { // Modo: Visualización ampliada de BPM
           display.setCursor(0, 20); display.setTextSize(2);
           display.print("BPM: "); 
-          display.print(ECG_getBPM());
+          display.print(bpmMAX30102);
           break;
         }
         case 2: { // Modo: Sensores ambientales y de saturación
@@ -266,7 +421,7 @@ if (++contadorRefresco >= 4) {
           break;
         }
         case 3: { // Modo: Dashboard general clínico
-          display.setCursor(0, 0);  display.print("BPM:  "); display.print(ECG_getBPM());
+          display.setCursor(0, 0);  display.print("BPM:  "); display.print(bpmMAX30102);
           display.setCursor(0, 20); display.print("SpO2: "); display.print(spo2Calculado); display.print("%");
           display.setCursor(0, 40); display.print("Temp: "); display.print(tempCalculada); display.print(" C");
           break;
@@ -277,15 +432,14 @@ if (++contadorRefresco >= 4) {
     lastUpdateSimuladores = tiempoActualLoop;
   }
   Sesion_actualizar(
-    ECG_getBPM(),
+    bpmMAX30102,
     spo2Calculado,
     ECG_getValue()
 );
   WebServer_update(
-    ECG_getBPM(),
+    bpmMAX30102,
     spo2Calculado,
-    tempCalculada,
-    ECG_getValue()
+    tempCalculada
 );
 
 }
