@@ -3,3 +3,12 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Backend (FastAPI)
+backend/.env
+__pycache__/
+*.pyc
+.venv/
+backend/monitor.db
+backend/data/
+

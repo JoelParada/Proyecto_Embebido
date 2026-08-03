@@ -30,4 +30,11 @@ const int pinSD_CS = 5;
 //================ BOTÓN REC =============
 const int btnREC = 13;
 
+//================ BACKEND (PC) ==========
+// Dirección del PC que corre el backend FastAPI (uvicorn en el puerto 8000).
+// El PC debe estar conectado al WiFi del ESP32; normalmente el primer
+// cliente del AP recibe la IP 192.168.4.2.
+#define BACKEND_HOST "192.168.4.2"
+#define BACKEND_PORT 8000
+
 #endif
